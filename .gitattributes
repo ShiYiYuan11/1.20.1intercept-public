@@ -1,0 +1,4 @@
+
+src/main/resources/META-INF/accesstransformer.cfg -text whitespace=cr-at-eol
+src/main/resources/intercept/mappings/*.tsrg -text whitespace=cr-at-eol
+*.dll binary

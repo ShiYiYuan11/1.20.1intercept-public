@@ -1,0 +1,5 @@
+Gradle launcher scripts
+Copyright 2015 the original author or authors.
+Copyright 2015-2021 the original authors.
+Licensed under the Apache License, Version 2.0.
+The complete license is included in LICENSE.txt in this directory.
