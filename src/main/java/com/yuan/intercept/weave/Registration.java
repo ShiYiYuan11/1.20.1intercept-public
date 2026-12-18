@@ -17,6 +17,7 @@ import org.objectweb.asm.tree.*;
 final class Registration {
     private static final Map<Path, Set<String>> PLANS = new ConcurrentHashMap<>();
     private static final Map<Path, Set<String>> CREATIVE_PLANS = new ConcurrentHashMap<>();
+    private static final Map<Path, Map<String, TypeRead>> TYPE_READS = new ConcurrentHashMap<>();
     private static final Set<String> REGISTRATION_EVENTS = Set.of(
             "net/minecraftforge/registries/RegisterEvent",
             "net/minecraftforge/registries/NewRegistryEvent",
@@ -58,6 +59,7 @@ final class Registration {
         final Set<String> registrationValues = new HashSet<>();
         final Set<String> nonVoidComputations = new HashSet<>();
         final Set<String> creativeCallbacks = new HashSet<>();
+        final Set<String> spawnEggTypeGetters = new HashSet<>();
         boolean registrationSink;
         MethodInfo(String owner, MethodNode method) { this.owner = owner; this.method = method; }
     }
@@ -67,11 +69,14 @@ final class Registration {
     private record Visit(String method, boolean registrationContext, boolean valueContext) {
         Visit(String method, boolean registrationContext) { this(method, registrationContext, false); }
     }
+    private record TypeRead(String owner, String field) { }
 
     static boolean keep(String owner, MethodNode method, ProtectionDomain domain) {
         Path source = Policy.sourcePath(domain);
-        return source != null && PLANS.computeIfAbsent(source, Registration::scan)
-                .contains(key(owner, method.name, method.desc));
+        if (source == null || !PLANS.computeIfAbsent(source, Registration::scan)
+                .contains(key(owner, method.name, method.desc))) return false;
+        TypeRead expected = TYPE_READS.getOrDefault(source, Map.of()).get(key(owner, method.name, method.desc));
+        return expected == null || expected.equals(registryEntityTypeGetter(method));
     }
 
     static Set<String> creative(String owner, MethodNode method, ProtectionDomain domain) {
@@ -137,7 +142,7 @@ final class Registration {
             boolean modBus = modSubscriber(node.visibleAnnotations);
             for (MethodNode method : node.methods) {
                 String id = key(node.name, method.name, method.desc);
-                methods.put(id, inspect(node.name, method, classes.keySet()));
+                methods.put(id, inspect(node.name, method, classes));
 
 
                 if (method.name.equals("<clinit>") || (mod && method.name.equals("<init>"))) roots.add(id);
@@ -158,6 +163,7 @@ final class Registration {
         } while (more);
 
         Set<String> keep = new HashSet<>();
+        Map<String, TypeRead> typeReads = new HashMap<>();
         Set<String> visited = new HashSet<>();
         Deque<Visit> queue = new ArrayDeque<>();
         roots.forEach(id -> queue.add(new Visit(id, false)));
@@ -178,6 +184,14 @@ final class Registration {
                 if (needed) queue.add(new Visit(next, true));
             }
             for (String factory : info.factories) queue.add(new Visit(factory, true));
+            if (context) for (String getter : info.spawnEggTypeGetters) {
+                MethodInfo candidate = methods.get(getter);
+                TypeRead read = candidate == null ? null : registryEntityTypeGetter(candidate.method);
+                if (read != null && classes.containsKey(read.owner)) {
+                    keep.add(getter);
+                    typeReads.put(getter, read);
+                }
+            }
 
 
             for (String value : info.registrationValues) queue.add(new Visit(value, false, true));
@@ -210,12 +224,14 @@ final class Registration {
             }
         } while (more);
         CREATIVE_PLANS.put(source, Set.copyOf(creative));
+        TYPE_READS.put(source, Map.copyOf(typeReads));
         System.out.println("[intercept] registration roots=" + roots.size() + " eventRoots=" + eventRoots.size()
                 + " retained=" + keep.size() + " source=" + source);
         return Set.copyOf(keep);
     }
 
-    private static MethodInfo inspect(String owner, MethodNode method, Set<String> ownedClasses) {
+    private static MethodInfo inspect(String owner, MethodNode method, Map<String, ClassNode> classes) {
+        Set<String> ownedClasses = classes.keySet();
         MethodInfo info = new MethodInfo(owner, method);
         for (AbstractInsnNode instruction : method.instructions) if (instruction instanceof MethodInsnNode call) {
             if (call.getOpcode() == Opcodes.INVOKESTATIC) info.statics.add(key(call.owner, call.name, call.desc));
@@ -255,6 +271,11 @@ final class Registration {
                     for (int i = Math.max(0, stack.size() - slots); i < stack.size(); i++) {
                         FactoryValue factory = factory(stack.get(i));
                         if (factory == null) continue;
+                        if (name.equals("<init>") && i == stack.size() - slots
+                                && desc.equals("(Ljava/util/function/Supplier;IILnet/minecraft/world/item/Item$Properties;)V")
+                                && factory.type.equals("java/util/function/Supplier") && spawnEggSubclass(target, classes)) {
+                            addHandles(info.spawnEggTypeGetters, factory);
+                        }
                         if (target.equals("net/minecraft/world/item/CreativeModeTab$Builder")
                                 && Set.of("icon", "m_257737_", "displayItems", "m_257501_").contains(name)) {
                             addHandles(info.creativeCallbacks, factory);
@@ -314,6 +335,38 @@ final class Registration {
 
     private static FactoryValue factory(Object value) {
         return value instanceof ValueSources sources ? sources.factory : null;
+    }
+
+    private static boolean spawnEggSubclass(String type, Map<String, ClassNode> classes) {
+        Set<String> seen = new HashSet<>();
+        while (type != null && seen.add(type)) {
+            if (type.equals("net/minecraftforge/common/ForgeSpawnEggItem")) return true;
+            ClassNode node = classes.get(type);
+            type = node == null ? null : node.superName;
+        }
+        return false;
+    }
+
+
+    private static TypeRead registryEntityTypeGetter(MethodNode method) {
+        if ((method.access & Opcodes.ACC_STATIC) == 0
+                || (method.access & (Opcodes.ACC_NATIVE | Opcodes.ACC_ABSTRACT | Opcodes.ACC_SYNCHRONIZED)) != 0
+                || !method.desc.equals("()Lnet/minecraft/world/entity/EntityType;")
+                || !method.tryCatchBlocks.isEmpty()) return null;
+        List<AbstractInsnNode> code = new ArrayList<>();
+        for (AbstractInsnNode instruction : method.instructions) if (instruction.getOpcode() >= 0
+                && instruction.getOpcode() != Opcodes.NOP) code.add(instruction);
+        if (code.size() == 4
+                && code.get(0) instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETSTATIC
+                && field.desc.equals("Lnet/minecraftforge/registries/RegistryObject;")
+                && code.get(1) instanceof MethodInsnNode get && get.getOpcode() == Opcodes.INVOKEVIRTUAL
+                && get.owner.equals("net/minecraftforge/registries/RegistryObject") && get.name.equals("get")
+                && get.desc.equals("()Ljava/lang/Object;")
+                && code.get(2) instanceof TypeInsnNode cast && cast.getOpcode() == Opcodes.CHECKCAST
+                && cast.desc.equals("net/minecraft/world/entity/EntityType") && code.get(3).getOpcode() == Opcodes.ARETURN) {
+            return new TypeRead(field.owner, field.name);
+        }
+        return null;
     }
 
     private static Set<String> sources(List<Object> values, int slots) {

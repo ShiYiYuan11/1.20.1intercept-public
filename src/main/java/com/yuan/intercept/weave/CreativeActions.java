@@ -1,9 +1,11 @@
 package com.yuan.intercept.weave;
 
 import java.util.Set;
+import java.util.HashSet;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.commons.AnalyzerAdapter;
 import org.objectweb.asm.tree.*;
 
 
@@ -12,7 +14,7 @@ final class CreativeActions {
     private static final String EVENT = "net/minecraftforge/event/BuildCreativeModeTabContentsEvent";
     private CreativeActions() { }
 
-    static void restrict(MethodNode method, Set<String> actions) {
+    static void restrict(String owner, MethodNode method, Set<String> actions) {
 
 
         for (AbstractInsnNode instruction : method.instructions) {
@@ -30,6 +32,7 @@ final class CreativeActions {
                 return;
             }
         }
+        Set<AbstractInsnNode> localArrayWrites = localArrayWrites(owner, method);
         for (AbstractInsnNode instruction : method.instructions.toArray()) {
             InsnList replacement = null;
             if (instruction instanceof MethodInsnNode call && !allowed(call, actions)) {
@@ -41,7 +44,8 @@ final class CreativeActions {
                 replacement = new InsnList();
                 replacement.add(new InsnNode(Type.getType(field.desc).getSize() == 2 ? Opcodes.POP2 : Opcodes.POP));
                 if (field.getOpcode() == Opcodes.PUTFIELD) replacement.add(new InsnNode(Opcodes.POP));
-            } else if (instruction.getOpcode() >= Opcodes.IASTORE && instruction.getOpcode() <= Opcodes.SASTORE) {
+            } else if (instruction.getOpcode() >= Opcodes.IASTORE && instruction.getOpcode() <= Opcodes.SASTORE
+                    && !localArrayWrites.contains(instruction)) {
                 replacement = new InsnList();
                 replacement.add(new InsnNode(instruction.getOpcode() == Opcodes.LASTORE
                         || instruction.getOpcode() == Opcodes.DASTORE ? Opcodes.POP2 : Opcodes.POP));
@@ -51,6 +55,44 @@ final class CreativeActions {
                 method.instructions.insertBefore(instruction, replacement);
                 method.instructions.remove(instruction);
             }
+        }
+    }
+
+
+    private static Set<AbstractInsnNode> localArrayWrites(String owner, MethodNode method) {
+        Set<AbstractInsnNode> writes = new HashSet<>();
+        Object fresh = new Object();
+        AbstractInsnNode[] current = {null};
+        AnalyzerAdapter origins = new AnalyzerAdapter(Opcodes.ASM9, owner, method.access, method.name, method.desc, null) {
+            @Override public void visitTypeInsn(int opcode, String type) {
+                super.visitTypeInsn(opcode, type);
+                if (opcode == Opcodes.ANEWARRAY && stack != null && !stack.isEmpty()) stack.set(stack.size() - 1, fresh);
+            }
+            @Override public void visitIntInsn(int opcode, int operand) {
+                super.visitIntInsn(opcode, operand);
+                if (opcode == Opcodes.NEWARRAY && stack != null && !stack.isEmpty()) stack.set(stack.size() - 1, fresh);
+            }
+            @Override public void visitMultiANewArrayInsn(String descriptor, int dimensions) {
+                super.visitMultiANewArrayInsn(descriptor, dimensions);
+                if (stack != null && !stack.isEmpty()) stack.set(stack.size() - 1, fresh);
+            }
+            @Override public void visitInsn(int opcode) {
+                if (opcode >= Opcodes.IASTORE && opcode <= Opcodes.SASTORE && stack != null) {
+                    int consumed = opcode == Opcodes.LASTORE || opcode == Opcodes.DASTORE ? 4 : 3;
+                    if (stack.size() >= consumed && stack.get(stack.size() - consumed) == fresh) writes.add(current[0]);
+                }
+                super.visitInsn(opcode);
+            }
+        };
+        try {
+            for (AbstractInsnNode instruction : method.instructions) {
+                current[0] = instruction;
+                instruction.accept(origins);
+            }
+            return writes;
+        } catch (RuntimeException unsupported) {
+
+            return Set.of();
         }
     }
 

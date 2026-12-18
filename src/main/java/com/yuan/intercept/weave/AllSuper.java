@@ -70,7 +70,7 @@ public final class AllSuper {
                 continue;
             }
             if (!creative.isEmpty()) {
-                CreativeActions.restrict(method, creative);
+                CreativeActions.restrict(node.name, method, creative);
                 changed = true;
                 continue;
             }
