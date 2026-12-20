@@ -2,6 +2,7 @@ package com.yuan.intercept.weave;
 
 import com.yuan.intercept.core.Policy;
 import com.yuan.intercept.core.Compatibility;
+import com.yuan.intercept.core.ForgeOwnership;
 
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
@@ -34,6 +35,17 @@ public final class Transformer implements ClassFileTransformer {
         try {
             if (Policy.isSystem(module, loader, className, domain) || Policy.isOwnDefinition(className, bytes)) {
                 byte[] patched = Patches.apply(className, bytes, loader);
+                if (!className.startsWith("com/yuan/intercept/")
+                        && ForgeOwnership.role(module, null) == ForgeOwnership.Role.PLATFORM) {
+                    try {
+                    byte[] recovered = CallbackCalls.apply(className, patched != null ? patched : bytes);
+                    if (recovered != null) patched = recovered;
+                    byte[] calls = CallSites.apply(className, patched != null ? patched : bytes, loader);
+                    if (calls != null) patched = calls;
+                    } catch (Throwable compatibilityFailure) {
+                        Compatibility.weavingFallback(compatibilityFailure, className);
+                    }
+                }
                 java.util.Set<String> callbacks = CompatibilityHooks.methods(className);
                 if (callbacks.isEmpty()) return patched;
                 try {
@@ -56,8 +68,14 @@ public final class Transformer implements ClassFileTransformer {
             byte[] supered = AllSuper.apply(className, source, loader, domain);
             byte[] out = supered != null ? supered : source;
             try {
+                if (ForgeOwnership.role(module, null) == ForgeOwnership.Role.THIRD_PARTY) {
+                    byte[] recovered = CallbackCalls.apply(className, out);
+                    if (recovered != null) out = recovered;
+                    byte[] calls = CallSites.apply(className, out, loader);
+                    if (calls != null) out = calls;
+                }
                 byte[] compatible = AllTryCatch.apply(className, out, loader);
-                return compatible != null ? compatible : locked == null && supered == null ? null : out;
+                return compatible != null ? compatible : out == bytes ? null : out;
             } catch (Throwable compatibilityFailure) {
 
                 Compatibility.weavingFallback(compatibilityFailure, className);

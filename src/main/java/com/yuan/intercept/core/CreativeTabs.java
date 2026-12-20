@@ -1,12 +1,19 @@
 package com.yuan.intercept.core;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.function.Supplier;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -15,8 +22,15 @@ public final class CreativeTabs {
     private static final StackWalker CALLERS = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     private static final LongAdder ALLOWED = new LongAdder();
     private static final LongAdder REJECTED = new LongAdder();
+    private static final LongAdder ICONS = new LongAdder();
+    private static final LongAdder ENTRY_READS = new LongAdder();
+    private static final Set<Class<?>> DATA_COLLECTIONS = Set.of(List.of().getClass(), List.of("").getClass(),
+            Set.of().getClass(), Set.of("").getClass(), Arrays.asList().getClass());
     private static final ClassValue<RegistrarAccess> REGISTRARS = new ClassValue<>() {
         @Override protected RegistrarAccess computeValue(Class<?> type) { return new RegistrarAccess(type); }
+    };
+    private static final ClassValue<ItemApi> ITEMS = new ClassValue<>() {
+        @Override protected ItemApi computeValue(Class<?> type) { return new ItemApi(type.getClassLoader()); }
     };
     private CreativeTabs() { }
 
@@ -58,8 +72,54 @@ public final class CreativeTabs {
         return api.isInstance(output) && (type.getModule() == api.getModule() || type.getModule() == forge.getModule());
     }
 
+
+    public static Supplier<?> icon(Object item) {
+        if (item == null) throw rejected("Missing declared creative icon item");
+        if (ForgeOwnership.role(item.getClass().getModule(), null) == null)
+            throw rejected("Creative icon is outside the actual GAME modules");
+        ItemApi api = ITEMS.get(item.getClass());
+        if (!api.item.isInstance(item) || !api.registered(item)) throw rejected("Creative icon is not a registered item");
+        ICONS.increment();
+        return () -> {
+            try { return api.stack.newInstance(item); }
+            catch (InvocationTargetException failure) { return CreativeTabs.<Object, RuntimeException>raise(failure.getCause()); }
+            catch (ReflectiveOperationException failure) { throw new IllegalStateException("Cannot build declared creative icon", failure); }
+        };
+    }
+
+
+    public static Collection<?> entries(Object registrar) {
+        if (registrar == null || ForgeOwnership.role(registrar.getClass().getModule(), null) != ForgeOwnership.Role.PLATFORM)
+            throw rejected("Creative entries require an actual Forge registrar");
+        RegistrarAccess access = REGISTRARS.get(registrar.getClass());
+        if (registrar.getClass() != gameClass("net.minecraftforge.registries.DeferredRegister", access.loader))
+            throw rejected("Creative entries require the exact Forge registrar class");
+        Object id = invoke(access.registryName, registrar);
+        if (id == null || id.getClass() != access.resourceLocation || !id.toString().equals("minecraft:item"))
+            throw rejected("Creative entries are limited to the item registry");
+        Object raw;
+        try { raw = access.entries.get(registrar); }
+        catch (IllegalAccessException failure) { throw new IllegalStateException("Cannot read Forge entry data", failure); }
+        if (raw == null || raw.getClass() != LinkedHashMap.class) throw rejected("Untrusted Forge entry backing map");
+        Class<?> registryObject = gameClass("net.minecraftforge.registries.RegistryObject", access.loader);
+        List<Object> snapshot = new ArrayList<>();
+        for (Object entry : ((Map<?,?>) raw).keySet()) {
+            if (entry == null || entry.getClass() != registryObject) throw rejected("Untrusted creative entry object");
+            snapshot.add(entry);
+        }
+        ENTRY_READS.increment();
+        return List.copyOf(snapshot);
+    }
+
+
+    public static Iterator<?> iterator(Object entries) {
+        if (entries == null || !DATA_COLLECTIONS.contains(entries.getClass())) throw rejected("Untrusted creative collection");
+        return ((Collection<?>) entries).iterator();
+    }
+
     public static Map<String, Long> snapshot() {
-        return Map.of("total.allowed", ALLOWED.sum(), "total.rejected", REJECTED.sum());
+        return Map.of("total.allowed", ALLOWED.sum(), "total.rejected", REJECTED.sum(),
+                "total.boundIcons", ICONS.sum(), "total.entrySnapshots", ENTRY_READS.sum());
     }
 
     private static boolean internal(Class<?> type) {
@@ -118,6 +178,7 @@ public final class CreativeTabs {
         final ClassLoader loader;
         final Method registryName;
         final Field modId;
+        final Field entries;
         final Class<?> resourceLocation;
         RegistrarAccess(Class<?> type) {
             if (!type.getName().equals("net.minecraftforge.registries.DeferredRegister") || !Policy.isSystem(type)) {
@@ -129,8 +190,46 @@ public final class CreativeTabs {
             try {
                 modId = type.getDeclaredField("modid");
                 if (modId.getType() != String.class || !modId.trySetAccessible()) throw new IllegalStateException("Registrar namespace is inaccessible");
+                entries = type.getDeclaredField("entries");
+                if (entries.getType() != Map.class || !entries.trySetAccessible()) throw new IllegalStateException("Registrar entries are inaccessible");
             } catch (NoSuchFieldException failure) { throw new IllegalStateException("Missing Forge registrar namespace", failure); }
         }
+    }
+
+    private static final class ItemApi {
+        final Class<?> item;
+        final Class<?> idType;
+        final Constructor<?> stack;
+        final Object registry;
+        final Method keys;
+        final Method value;
+        ItemApi(ClassLoader loader) {
+            item = gameClass("net.minecraft.world.item.Item", loader);
+            idType = gameClass("net.minecraft.resources.ResourceLocation", loader);
+            Class<?> stacks = gameClass("net.minecraft.world.item.ItemStack", loader);
+            Class<?> itemLike = gameClass("net.minecraft.world.level.ItemLike", loader);
+            Class<?> registries = gameClass("net.minecraftforge.registries.ForgeRegistries", loader);
+            Class<?> registryType = gameClass("net.minecraftforge.registries.ForgeRegistry", loader);
+            try {
+                stack = stacks.getConstructor(itemLike);
+                registry = registries.getField("ITEMS").get(null);
+            } catch (ReflectiveOperationException failure) { throw new IllegalStateException("Cannot bind creative item data", failure); }
+            if (registry == null || registry.getClass() != registryType) throw rejected("Not the actual item registry");
+            keys = method(registryType, false, new String[]{"getKeys"});
+            value = method(registryType, false, new String[]{"getValue"}, idType);
+        }
+        boolean registered(Object candidate) {
+            for (Object id : (Set<?>) invoke(keys, registry)) {
+                if (id != null && id.getClass() == idType && invoke(value, registry, id) == candidate) return true;
+            }
+            return false;
+        }
+    }
+
+    private static Class<?> gameClass(String name, ClassLoader loader) {
+        Class<?> type = platformClass(name, loader);
+        if (ForgeOwnership.role(type.getModule(), null) != ForgeOwnership.Role.PLATFORM) throw rejected("Creative API is not in the actual GAME platform modules");
+        return type;
     }
 
     private static Class<?> platformClass(String name, ClassLoader loader) {

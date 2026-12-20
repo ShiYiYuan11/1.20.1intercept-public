@@ -14,9 +14,66 @@ public final class Compatibility {
     private static final LongAdder RECOVERED = new LongAdder();
     private static final LongAdder VERSION_RELAXATIONS = new LongAdder();
     private static final LongAdder WEAVING_FALLBACKS = new LongAdder();
+    private static final LongAdder LINKED_CALL_SITES = new LongAdder();
+    private static final boolean TRACE_RECOVERY = Boolean.getBoolean("intercept.compatibilityTrace");
     private static final Map<String, LongAdder> COUNTS = new ConcurrentHashMap<>();
     private static final Set<java.nio.file.Path> DISABLED_MOD_FILES = ConcurrentHashMap.newKeySet();
     private static final StackWalker LOAD_CALLERS = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final ClassValue<List<java.lang.reflect.Field>> CONTROL_CONSTANTS = new ClassValue<>() {
+        @Override protected List<java.lang.reflect.Field> computeValue(Class<?> type) {
+            List<java.lang.reflect.Field> result = new ArrayList<>();
+
+
+            try (var stream = type.getResourceAsStream('/' + type.getName().replace('.', '/') + ".class")) {
+                if (stream == null) return List.of();
+                var node = new org.objectweb.asm.tree.ClassNode();
+                new org.objectweb.asm.ClassReader(stream).accept(node, org.objectweb.asm.ClassReader.SKIP_CODE
+                        | org.objectweb.asm.ClassReader.SKIP_DEBUG | org.objectweb.asm.ClassReader.SKIP_FRAMES);
+                for (var declared : node.fields) {
+                    int flags = declared.access;
+                    if ((flags & (org.objectweb.asm.Opcodes.ACC_STATIC | org.objectweb.asm.Opcodes.ACC_FINAL))
+                            != (org.objectweb.asm.Opcodes.ACC_STATIC | org.objectweb.asm.Opcodes.ACC_FINAL)
+                            || !declared.desc.equals('L' + type.getName().replace('.', '/') + ';')) continue;
+                    var field = type.getDeclaredField(declared.name);
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) && field.getType() == type
+                            && field.trySetAccessible()) result.add(field);
+                }
+            } catch (IOException | ReflectiveOperationException unreadable) {
+                return List.of();
+            }
+            return List.copyOf(result);
+        }
+    };
+    private static final ClassValue<Set<String>> VALIDATIONS = new ClassValue<>() {
+        @Override protected Set<String> computeValue(Class<?> type) {
+            try (var stream = type.getResourceAsStream('/' + type.getName().replace('.', '/') + ".class")) {
+                if (stream == null) return Set.of();
+                var node = new org.objectweb.asm.tree.ClassNode();
+                new org.objectweb.asm.ClassReader(stream).accept(node,
+                        org.objectweb.asm.ClassReader.SKIP_DEBUG | org.objectweb.asm.ClassReader.SKIP_FRAMES);
+                Set<String> result = new HashSet<>();
+                for (var method : node.methods) {
+                    boolean throwsFailure = false, returnsNormally = false, changesState = false;
+                    for (var instruction : method.instructions) {
+                        int opcode = instruction.getOpcode();
+                        if (opcode == org.objectweb.asm.Opcodes.ATHROW) throwsFailure = true;
+                        if (opcode >= org.objectweb.asm.Opcodes.IRETURN && opcode <= org.objectweb.asm.Opcodes.RETURN) returnsNormally = true;
+                        if (opcode == org.objectweb.asm.Opcodes.PUTFIELD || opcode == org.objectweb.asm.Opcodes.PUTSTATIC
+                                || opcode == org.objectweb.asm.Opcodes.MONITORENTER || opcode == org.objectweb.asm.Opcodes.MONITOREXIT
+                                || (opcode >= org.objectweb.asm.Opcodes.IASTORE && opcode <= org.objectweb.asm.Opcodes.SASTORE)
+                                || (instruction instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode dynamic
+                                && !dynamic.bsm.getOwner().equals("java/lang/invoke/StringConcatFactory"))) changesState = true;
+                        if (instruction instanceof org.objectweb.asm.tree.MethodInsnNode call && !call.name.equals("<init>")
+                                && org.objectweb.asm.Type.getReturnType(call.desc).getSort() == org.objectweb.asm.Type.VOID) changesState = true;
+                    }
+                    if (throwsFailure && returnsNormally && !changesState) result.add(method.name + method.desc);
+                }
+                return Set.copyOf(result);
+            } catch (IOException unreadable) {
+                return Set.of();
+            }
+        }
+    };
     private static final ClassValue<MethodHandle> REGISTRY_CACHES = new ClassValue<>() {
         @Override protected MethodHandle computeValue(Class<?> state) {
             for (String name : new String[]{"initCache", "m_60611_"}) {
@@ -61,6 +118,152 @@ public final class Compatibility {
 
     public static void ignoreFailure(Throwable failure, String context) {
         if (!failure(failure, context)) Compatibility.<RuntimeException>raise(failure);
+    }
+
+
+    public static java.lang.invoke.CallSite callSite(MethodHandles.Lookup caller, MethodType type,
+                                                     MethodHandle target, String context) {
+        requireGameCaller(caller);
+        return guardedCallSite(caller, type, target, context);
+    }
+
+    public static java.lang.invoke.CallSite symbolicCallSite(MethodHandles.Lookup caller, MethodType type,
+            int opcode, String owner, String name, String descriptor, String context) throws ReflectiveOperationException {
+        requireGameCaller(caller);
+        ClassLoader loader = caller.lookupClass().getClassLoader();
+        Class<?> declared = Class.forName(owner.replace('/', '.'), false, loader);
+        MethodType signature = MethodType.fromMethodDescriptorString(descriptor, loader);
+
+
+        MethodHandle target = switch (opcode) {
+            case org.objectweb.asm.Opcodes.INVOKESTATIC -> caller.findStatic(declared, name, signature);
+            case org.objectweb.asm.Opcodes.INVOKEVIRTUAL, org.objectweb.asm.Opcodes.INVOKEINTERFACE -> caller.findVirtual(declared, name, signature);
+            case org.objectweb.asm.Opcodes.INVOKESPECIAL -> caller.findSpecial(declared, name, signature, caller.lookupClass());
+            default -> throw new IllegalArgumentException("Unsupported recovery invocation");
+        };
+        return guardedCallSite(caller, type, target, context);
+    }
+
+    private static void requireGameCaller(MethodHandles.Lookup caller) {
+        Class<?> owner = caller.lookupClass();
+        if (!caller.hasFullPrivilegeAccess() || (caller.lookupModes() & MethodHandles.Lookup.ORIGINAL) == 0
+                || ForgeOwnership.role(owner.getModule(), Policy.sourcePath(owner.getProtectionDomain())) == null) {
+            throw new SecurityException("Recovery requires an actual Forge GAME caller");
+        }
+    }
+
+    private static java.lang.invoke.CallSite guardedCallSite(MethodHandles.Lookup caller, MethodType type,
+                                                             MethodHandle target, String context) {
+        MethodHandle original = target.asFixedArity().asType(type);
+
+
+        try {
+            var member = caller.revealDirect(target.asFixedArity());
+            if (VALIDATIONS.get(member.getDeclaringClass()).contains(member.getName() + member.getMethodType().toMethodDescriptorString())) {
+                return new java.lang.invoke.ConstantCallSite(original);
+            }
+        } catch (IllegalArgumentException opaqueTarget) {
+            return new java.lang.invoke.ConstantCallSite(original);
+        }
+        Class<?> result = type.returnType();
+        MethodHandle recover = MethodHandles.insertArguments(CallRecovery.HANDLER, 1, context);
+        MethodHandle empty = MethodHandles.dropArguments(MethodHandles.zero(result), 0, Throwable.class);
+        MethodHandle rethrow = MethodHandles.throwException(result, Throwable.class);
+        MethodHandle handler = MethodHandles.guardWithTest(recover, empty, rethrow);
+        MethodHandle guarded = MethodHandles.catchException(original, Throwable.class, handler);
+        LINKED_CALL_SITES.increment();
+        return new java.lang.invoke.ConstantCallSite(guarded);
+    }
+
+    private static final class CallRecovery {
+        static final MethodHandle HANDLER = handler();
+        private static MethodHandle handler() {
+            try {
+                return MethodHandles.publicLookup().findStatic(Compatibility.class, "callFailure",
+                        MethodType.methodType(boolean.class, Throwable.class, String.class));
+            } catch (ReflectiveOperationException impossible) {
+                throw new ExceptionInInitializerError(impossible);
+            }
+        }
+    }
+
+    public static boolean callFailure(Throwable failure, String context) {
+        if (TRACE_RECOVERY && failure instanceof LinkageError) failure.printStackTrace(System.err);
+        if (!recoverable(failure)) return false;
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Deque<Throwable> pending = new ArrayDeque<>();
+        pending.add(failure);
+        while (!pending.isEmpty()) {
+            Throwable current = pending.removeFirst();
+            if (!seen.add(current)) continue;
+
+
+            if (current instanceof SecurityException || (current instanceof Exception && !(current instanceof RuntimeException))) return false;
+            Throwable cause = current.getCause();
+            if (cause != null) pending.add(cause);
+            for (Throwable suppressed : current.getSuppressed()) pending.add(suppressed);
+        }
+        return failure(failure, context);
+    }
+
+
+    @SuppressWarnings("unchecked")
+    public static void mapForEach(Object entries,Object action,String context) {
+        Map<Object,Object> map=(Map<Object,Object>)Objects.requireNonNull(entries);
+        java.util.function.BiConsumer<Object,Object> callback=(java.util.function.BiConsumer<Object,Object>)Objects.requireNonNull(action);
+        map.forEach(new java.util.function.BiConsumer<>() {
+            @Override public void accept(Object key,Object value) {
+                try{callback.accept(key,value);}
+                catch(Throwable failure){
+                    if(!batchFailure(failure,callback,key,value,context))Compatibility.<RuntimeException>raise(failure);
+                }
+            }
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void iterableForEach(Object entries,Object action,String context) {
+        Iterable<Object> iterable=(Iterable<Object>)Objects.requireNonNull(entries);
+        iterable.forEach(isolatingConsumer(action,context));
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void iteratorForEach(Object entries,Object action,String context) {
+        ((Iterator<Object>)Objects.requireNonNull(entries)).forEachRemaining(isolatingConsumer(action,context));
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void streamForEach(Object entries,Object action,String context,boolean ordered) {
+        java.util.stream.Stream<Object> stream=(java.util.stream.Stream<Object>)Objects.requireNonNull(entries);
+        if(ordered)stream.forEachOrdered(isolatingConsumer(action,context));
+        else stream.forEach(isolatingConsumer(action,context));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.function.Consumer<Object> isolatingConsumer(Object action,String context) {
+        java.util.function.Consumer<Object> callback=(java.util.function.Consumer<Object>)Objects.requireNonNull(action);
+        return new java.util.function.Consumer<>() {
+            @Override public void accept(Object value) {
+                try{callback.accept(value);}
+                catch(Throwable failure){
+                    if(!batchFailure(failure,callback,value,null,context))Compatibility.<RuntimeException>raise(failure);
+                }
+            }
+        };
+    }
+
+    private static boolean batchFailure(Throwable failure,Object callback,Object key,Object value,String context) {
+        if(!recoverable(failure))return false;
+        if(!thirdParty(callback)&&!thirdParty(key)&&!thirdParty(value))return false;
+        return failure(failure,context);
+    }
+
+    private static boolean thirdParty(Object object) {
+        if(object==null)return false;
+        Class<?> type=object instanceof Class<?> represented?represented:object.getClass();
+        ForgeOwnership.Role module=ForgeOwnership.role(type.getModule(),null);
+        if(module!=null)return module==ForgeOwnership.Role.THIRD_PARTY;
+        return ForgeOwnership.role(null,Policy.sourcePath(type.getProtectionDomain()))==ForgeOwnership.Role.THIRD_PARTY;
     }
 
 
@@ -179,14 +382,27 @@ public final class Compatibility {
             if (!seen.add(current)) continue;
             if (seen.size() > 256 || current instanceof VirtualMachineError || current instanceof ThreadDeath
                     || current instanceof VerifyError || current instanceof ClassFormatError
-                    || current instanceof InterruptedException
+                    || current instanceof InterruptedException || current instanceof java.util.concurrent.CancellationException
                     || (current instanceof IOException && !(current instanceof FileNotFoundException))) return false;
+            if (controlSignal(current)) return false;
             if (current instanceof FileNotFoundException && outputFailure(current)) return false;
             Throwable cause = current.getCause();
             if (cause != null) pending.add(cause);
             for (Throwable suppressed : current.getSuppressed()) pending.add(suppressed);
         }
         return true;
+    }
+
+    private static boolean controlSignal(Throwable failure) {
+        Class<?> type = failure.getClass();
+        if (ForgeOwnership.role(type.getModule(), Policy.sourcePath(type.getProtectionDomain())) != ForgeOwnership.Role.PLATFORM) return false;
+        List<java.lang.reflect.Field> constants = CONTROL_CONSTANTS.get(type);
+        if (constants.isEmpty() || failure.getStackTrace().length != 0) return false;
+        for (var field : constants) {
+            try { if (field.get(null) == failure) return true; }
+            catch (IllegalAccessException inaccessible) { return true; }
+        }
+        return false;
     }
 
     private static boolean outputFailure(Throwable failure) {
@@ -249,6 +465,7 @@ public final class Compatibility {
         result.put("total.recovered", RECOVERED.sum());
         result.put("total.versionRelaxations", VERSION_RELAXATIONS.sum());
         result.put("total.weavingFallbacks", WEAVING_FALLBACKS.sum());
+        result.put("total.linkedCallSites", LINKED_CALL_SITES.sum());
         return Collections.unmodifiableMap(result);
     }
 

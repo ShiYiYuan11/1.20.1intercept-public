@@ -33,9 +33,20 @@ final class CreativeActions {
             }
         }
         Set<AbstractInsnNode> localArrayWrites = localArrayWrites(owner, method);
+        Set<AbstractInsnNode> iconReferences = iconReferences(owner, method);
         for (AbstractInsnNode instruction : method.instructions.toArray()) {
             InsnList replacement = null;
-            if (instruction instanceof MethodInsnNode call && !allowed(call, actions)) {
+            if (instruction instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEVIRTUAL
+                    && call.owner.equals("net/minecraftforge/registries/DeferredRegister") && call.name.equals("getEntries")
+                    && call.desc.equals("()Ljava/util/Collection;")) {
+                replacement = bridge("creativeEntries", "(Ljava/lang/Object;)Ljava/util/Collection;");
+            } else if (instruction instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEINTERFACE
+                    && Set.of("java/util/Collection", "java/util/List", "java/util/Set", "java/lang/Iterable").contains(call.owner)
+                    && call.name.equals("iterator") && call.desc.equals("()Ljava/util/Iterator;")) {
+                replacement = bridge("creativeIterator", "(Ljava/lang/Object;)Ljava/util/Iterator;");
+            } else if (instruction instanceof InvokeDynamicInsnNode && iconReferences.contains(instruction)) {
+                replacement = bridge("creativeIcon", "(Ljava/lang/Object;)Ljava/util/function/Supplier;");
+            } else if (instruction instanceof MethodInsnNode call && !allowed(call, actions)) {
                 replacement = discard(call.desc, call.getOpcode() != Opcodes.INVOKESTATIC);
             } else if (instruction instanceof InvokeDynamicInsnNode dynamic && !lambda(dynamic, actions)) {
                 replacement = discard(dynamic.desc, false);
@@ -56,6 +67,55 @@ final class CreativeActions {
                 method.instructions.remove(instruction);
             }
         }
+    }
+
+    private static InsnList bridge(String name, String descriptor) {
+        InsnList code = new InsnList();
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "com/yuan/intercept/boot/BootBridge", name, descriptor, false));
+        return code;
+    }
+
+
+    private static Set<AbstractInsnNode> iconReferences(String owner, MethodNode method) {
+        Set<AbstractInsnNode> result = new HashSet<>();
+        AbstractInsnNode[] current = {null};
+        AnalyzerAdapter origins = new AnalyzerAdapter(Opcodes.ASM9, owner, method.access, method.name, method.desc, null) {
+            @Override public void visitInvokeDynamicInsn(String name, String desc, Handle bootstrap, Object... arguments) {
+                super.visitInvokeDynamicInsn(name, desc, bootstrap, arguments);
+                if (current[0] instanceof InvokeDynamicInsnNode dynamic && vanillaIcon(dynamic)
+                        && stack != null && !stack.isEmpty()) stack.set(stack.size() - 1, dynamic);
+            }
+            @Override public void visitMethodInsn(int opcode, String target, String name, String desc, boolean itf) {
+                if (opcode == Opcodes.INVOKEVIRTUAL && target.equals(TAB + "$Builder")
+                        && Set.of("icon", "m_257737_").contains(name)
+                        && desc.equals("(Ljava/util/function/Supplier;)L" + TAB + "$Builder;")
+                        && stack != null && !stack.isEmpty()
+                        && stack.get(stack.size() - 1) instanceof InvokeDynamicInsnNode dynamic && vanillaIcon(dynamic)) result.add(dynamic);
+                super.visitMethodInsn(opcode, target, name, desc, itf);
+            }
+        };
+        try {
+            for (AbstractInsnNode instruction : method.instructions) { current[0] = instruction; instruction.accept(origins); }
+            return result;
+        } catch (RuntimeException unsupported) { return Set.of(); }
+    }
+
+    private static boolean vanillaIcon(InvokeDynamicInsnNode dynamic) {
+        Type[] capture = Type.getArgumentTypes(dynamic.desc);
+        return dynamic.name.equals("get") && capture.length == 1 && capture[0].getSort() == Type.OBJECT
+                && Type.getReturnType(dynamic.desc).getDescriptor().equals("Ljava/util/function/Supplier;")
+                && dynamic.bsm.getTag() == Opcodes.H_INVOKESTATIC
+                && dynamic.bsm.getOwner().equals("java/lang/invoke/LambdaMetafactory") && dynamic.bsm.getName().equals("metafactory")
+                && !dynamic.bsm.isInterface()
+                && dynamic.bsm.getDesc().equals("(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
+                && dynamic.bsmArgs.length == 3
+                && dynamic.bsmArgs[0] instanceof Type sam && sam.getDescriptor().equals("()Ljava/lang/Object;")
+                && dynamic.bsmArgs[1] instanceof Handle target && target.getTag() == Opcodes.H_INVOKEVIRTUAL
+                && !target.isInterface()
+                && target.getOwner().equals("net/minecraft/world/item/Item")
+                && Set.of("getDefaultInstance", "m_7968_").contains(target.getName())
+                && target.getDesc().equals("()Lnet/minecraft/world/item/ItemStack;")
+                && dynamic.bsmArgs[2] instanceof Type product && product.getDescriptor().equals("()Lnet/minecraft/world/item/ItemStack;");
     }
 
 

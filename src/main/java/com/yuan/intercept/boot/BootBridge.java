@@ -20,6 +20,13 @@ public final class BootBridge {
         void platformPaths(Object paths);
         void platformResources(Object resources, Object manager);
         boolean compatibilityFailure(Throwable failure, String context);
+        java.lang.invoke.CallSite compatibilityCallSite(MethodHandles.Lookup caller, java.lang.invoke.MethodType type,
+                int opcode, String owner, String name, String descriptor, String context) throws ReflectiveOperationException;
+        void compatibilityMapForEach(Object entries, Object action, String context);
+        void compatibilityIterableForEach(Object entries, Object action, String context);
+        void compatibilityIteratorForEach(Object entries, Object action, String context);
+        void compatibilityStreamForEach(Object entries, Object action, String context);
+        void compatibilityStreamForEachOrdered(Object entries, Object action, String context);
         void ignoreFailure(Throwable failure, String context);
         void registryInitCache(Object state);
         boolean skipEmptyModFile(Object file);
@@ -27,6 +34,9 @@ public final class BootBridge {
         java.util.List<?> resourceModFiles(java.util.List<?> files);
         java.util.function.Supplier<?> creativeTabSupplier(Object registrar, String name, Object supplier);
         boolean creativeOutputAllowed(Object output);
+        java.util.function.Supplier<?> creativeIcon(Object item);
+        java.util.Collection<?> creativeEntries(Object registrar);
+        java.util.Iterator<?> creativeIterator(Object entries);
         boolean forgeVersionAllowed(String id, String installed, String range);
         java.util.function.Supplier<String> compatibilityProtocol(Object supplier);
         boolean renderAllowed(Object entity, Object renderer);
@@ -70,6 +80,16 @@ public final class BootBridge {
     public static void platformPaths(Object paths) { callbacks.platformPaths(paths); }
     public static void platformResources(Object resources, Object manager) { callbacks.platformResources(resources, manager); }
     public static boolean compatibilityFailure(Throwable failure, String context) { return callbacks.compatibilityFailure(failure, context); }
+    public static java.lang.invoke.CallSite compatibilityCallSite(MethodHandles.Lookup caller, String name,
+            java.lang.invoke.MethodType type, int opcode, String owner, String targetName, String descriptor,
+            String context) throws ReflectiveOperationException {
+        return callbacks.compatibilityCallSite(caller, type, opcode, owner, targetName, descriptor, context);
+    }
+    public static void compatibilityMapForEach(Object entries, Object action, String context) { callbacks.compatibilityMapForEach(entries, action, context); }
+    public static void compatibilityIterableForEach(Object entries, Object action, String context) { callbacks.compatibilityIterableForEach(entries, action, context); }
+    public static void compatibilityIteratorForEach(Object entries, Object action, String context) { callbacks.compatibilityIteratorForEach(entries, action, context); }
+    public static void compatibilityStreamForEach(Object entries, Object action, String context) { callbacks.compatibilityStreamForEach(entries, action, context); }
+    public static void compatibilityStreamForEachOrdered(Object entries, Object action, String context) { callbacks.compatibilityStreamForEachOrdered(entries, action, context); }
     public static void ignoreFailure(Throwable failure, String context) { callbacks.ignoreFailure(failure, context); }
     public static void registryInitCache(Object state) { callbacks.registryInitCache(state); }
     public static boolean skipEmptyModFile(Object file) { return callbacks.skipEmptyModFile(file); }
@@ -79,6 +99,9 @@ public final class BootBridge {
         return callbacks.creativeTabSupplier(registrar, name, supplier);
     }
     public static boolean creativeOutputAllowed(Object output) { return callbacks.creativeOutputAllowed(output); }
+    public static java.util.function.Supplier<?> creativeIcon(Object item) { return callbacks.creativeIcon(item); }
+    public static java.util.Collection<?> creativeEntries(Object registrar) { return callbacks.creativeEntries(registrar); }
+    public static java.util.Iterator<?> creativeIterator(Object entries) { return callbacks.creativeIterator(entries); }
     public static boolean forgeVersionAllowed(String id, String installed, String range) { return callbacks.forgeVersionAllowed(id, installed, range); }
     public static java.util.function.Supplier<String> compatibilityProtocol(Object supplier) { return callbacks.compatibilityProtocol(supplier); }
     public static boolean renderAllowed(Object entity, Object renderer) { return callbacks.renderAllowed(entity, renderer); }

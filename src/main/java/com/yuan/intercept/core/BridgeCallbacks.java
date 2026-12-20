@@ -19,6 +19,15 @@ final class BridgeCallbacks implements BootBridge.Callbacks {
     public void platformPaths(Object paths) { RuntimeOrigins.capturePaths(paths); }
     public void platformResources(Object resources, Object manager) { RuntimeOrigins.captureResources(resources, manager); }
     public boolean compatibilityFailure(Throwable failure, String context) { return Compatibility.failure(failure, context); }
+    public java.lang.invoke.CallSite compatibilityCallSite(MethodHandles.Lookup caller, java.lang.invoke.MethodType type,
+            int opcode, String owner, String name, String descriptor, String context) throws ReflectiveOperationException {
+        return Compatibility.symbolicCallSite(caller, type, opcode, owner, name, descriptor, context);
+    }
+    public void compatibilityMapForEach(Object entries, Object action, String context) { Compatibility.mapForEach(entries, action, context); }
+    public void compatibilityIterableForEach(Object entries, Object action, String context) { Compatibility.iterableForEach(entries, action, context); }
+    public void compatibilityIteratorForEach(Object entries, Object action, String context) { Compatibility.iteratorForEach(entries, action, context); }
+    public void compatibilityStreamForEach(Object entries, Object action, String context) { Compatibility.streamForEach(entries, action, context, false); }
+    public void compatibilityStreamForEachOrdered(Object entries, Object action, String context) { Compatibility.streamForEach(entries, action, context, true); }
     public void ignoreFailure(Throwable failure, String context) { Compatibility.ignoreFailure(failure, context); }
     public void registryInitCache(Object state) { Compatibility.registryInitCache(state); }
     public boolean skipEmptyModFile(Object file) { return Compatibility.skipEmptyModFile(file); }
@@ -28,6 +37,9 @@ final class BridgeCallbacks implements BootBridge.Callbacks {
         return CreativeTabs.supplier(registrar, name, supplier);
     }
     public boolean creativeOutputAllowed(Object output) { return CreativeTabs.outputAllowed(output); }
+    public java.util.function.Supplier<?> creativeIcon(Object item) { return CreativeTabs.icon(item); }
+    public java.util.Collection<?> creativeEntries(Object registrar) { return CreativeTabs.entries(registrar); }
+    public java.util.Iterator<?> creativeIterator(Object entries) { return CreativeTabs.iterator(entries); }
     public boolean forgeVersionAllowed(String id, String installed, String range) { return Compatibility.versionAllowed(id, installed, range); }
     public java.util.function.Supplier<String> compatibilityProtocol(Object supplier) { return Compatibility.protocolSupplier(supplier); }
     public boolean renderAllowed(Object entity, Object renderer) { return Guard.renderAllowed(entity, renderer); }
